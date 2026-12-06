@@ -29,6 +29,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, error};
 
+// Geneva OBO prefixes every field with any other struct name; this is what MA/mdsd writes.
+const GENEVA_STRUCT_NAME: &str = "MdsContainer";
 const CS_VERSION_4: i64 = 0x400;
 const CS_VERSION_4_DISPLAY: &str = "4.0";
 const KEY_CSVER: &str = "__csver__";
@@ -867,6 +869,8 @@ pub(crate) struct MetadataFields {
     pub namespace: String,
     // GCS transport event version; distinct from the Common Schema `env_ver`.
     pub event_version: String,
+    // `/Name=Value` for each additional identity component, appended to the metadata string.
+    identity_suffix: String,
     metadata_string: String, // preformatted metadata string for central blob
 }
 
@@ -877,10 +881,15 @@ impl MetadataFields {
         role_instance: String,
         namespace: String,
         event_version: String,
+        identity_suffix: String,
     ) -> Self {
-        let metadata_string = format!(
-            "namespace={}/eventVersion={}/tenant={}/role={}/roleinstance={}",
-            namespace, event_version, tenant, role, role_instance
+        let metadata_string = format_metadata_string(
+            &namespace,
+            &event_version,
+            &tenant,
+            &role,
+            &role_instance,
+            &identity_suffix,
         );
 
         Self {
@@ -889,6 +898,7 @@ impl MetadataFields {
             role_instance,
             namespace,
             event_version,
+            identity_suffix,
             metadata_string,
         }
     }
@@ -900,11 +910,28 @@ impl MetadataFields {
     }
 
     fn metadata_string_for(&self, role: &str, role_instance: &str) -> String {
-        format!(
-            "namespace={}/eventVersion={}/tenant={}/role={}/roleinstance={}",
-            self.namespace, self.event_version, self.tenant, role, role_instance
+        format_metadata_string(
+            &self.namespace,
+            &self.event_version,
+            &self.tenant,
+            role,
+            role_instance,
+            &self.identity_suffix,
         )
     }
+}
+
+fn format_metadata_string(
+    namespace: &str,
+    event_version: &str,
+    tenant: &str,
+    role: &str,
+    role_instance: &str,
+    identity_suffix: &str,
+) -> String {
+    format!(
+        "namespace={namespace}/eventVersion={event_version}/tenant={tenant}/role={role}/roleinstance={role_instance}{identity_suffix}"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,6 +1358,7 @@ impl OtlpEncoder {
             String::new(),
             String::new(),
             String::new(),
+            String::new(),
         );
         let role_overrides = RoleOverrides::default();
         let scope_routing = LogScopeRouting::None;
@@ -1528,7 +1556,7 @@ impl OtlpEncoder {
 
     /// Create log schema entry.
     fn create_schema(schema_id: u64, field_info: &[FieldDef]) -> CentralSchemaEntry {
-        let schema = BondEncodedSchema::from_fields("OtlpLogRecord", "telemetry", field_info); //TODO - use actual struct name and namespace
+        let schema = BondEncodedSchema::from_fields(GENEVA_STRUCT_NAME, "", field_info);
 
         let schema_bytes = schema.as_bytes();
         let schema_md5: [u8; 16] = Md5::digest(schema_bytes).into();
@@ -1543,7 +1571,7 @@ impl OtlpEncoder {
 
     /// Create span schema entry.
     fn create_span_schema(schema_id: u64, field_info: &[FieldDef]) -> CentralSchemaEntry {
-        let schema = BondEncodedSchema::from_fields("OtlpSpanRecord", "telemetry", field_info);
+        let schema = BondEncodedSchema::from_fields(GENEVA_STRUCT_NAME, "", field_info);
 
         let schema_bytes = schema.as_bytes();
         let schema_md5: [u8; 16] = Md5::digest(schema_bytes).into();
@@ -1779,7 +1807,27 @@ mod tests {
             "TestRoleInstance".to_string(),
             namespace.to_string(),
             "Ver1v0".to_string(),
+            String::new(),
         )
+    }
+
+    /// Guarantees: The blob metadata keeps the identity components when a
+    /// record's resource overrides the role or role instance.
+    #[test]
+    fn metadata_string_for_role_override_keeps_identity_components() {
+        let metadata = MetadataFields::new(
+            "TestTenant".to_string(),
+            "TestRole".to_string(),
+            "TestRoleInstance".to_string(),
+            "ns".to_string(),
+            "Ver1v0".to_string(),
+            "/Region=uscentral".to_string(),
+        );
+
+        assert_eq!(
+            metadata.metadata_string_for("OtherRole", "OtherInstance"),
+            "namespace=ns/eventVersion=Ver1v0/tenant=TestTenant/role=OtherRole/roleinstance=OtherInstance/Region=uscentral"
+        );
     }
 
     fn encode_log_batch_via_proto<'a>(
@@ -2004,6 +2052,37 @@ mod tests {
             .to_owned();
         *offset += length;
         value
+    }
+
+    fn schema_struct_names(entry: &CentralSchemaEntry) -> (String, String) {
+        let bytes = entry.schema.as_bytes();
+        // Skip the "SP" signature, protocol version, and struct count.
+        let mut offset = 8;
+        let struct_name = read_bond_string(bytes, &mut offset);
+        let qualified_name = read_bond_string(bytes, &mut offset);
+        (struct_name, qualified_name)
+    }
+
+    /// Scenario: Log and span rows are encoded for upload.
+    /// Guarantees: Both schemas use MA's unqualified `MdsContainer` struct, so Geneva
+    /// OBO reads fields such as `resourceId` and `category` without a struct prefix.
+    #[test]
+    fn log_and_span_schemas_use_mds_container_struct() {
+        let fields = [FieldDef {
+            name: Cow::Borrowed(FIELD_ENV_NAME),
+            type_id: BondDataType::BT_STRING,
+            field_id: 1,
+        }];
+
+        for entry in [
+            OtlpEncoder::create_schema(1, &fields),
+            OtlpEncoder::create_span_schema(1, &fields),
+        ] {
+            assert_eq!(
+                schema_struct_names(&entry),
+                ("MdsContainer".to_string(), "MdsContainer".to_string())
+            );
+        }
     }
 
     /// Scenario: A canonical OTLP log has no explicit event name.
